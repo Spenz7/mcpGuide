@@ -1,0 +1,61 @@
+sequenceDiagram
+    autonumber
+
+    actor User
+    participant Host as Host (Claude Desktop)
+    participant Model as LLM
+    participant Client as MCP Client
+    participant Server as MCP Server
+    participant API as External API (Loki / GitLab)
+
+    rect rgb(235, 245, 255)
+        Note over Host,API: PHASE 1 - Discovery
+        Host->>Client: create client per server (1:1)
+        Client->>Server: tools/list (JSON-RPC 2.0)
+        Server-->>Client: tool schemas
+        Client-->>Host: discovered tools
+        Host->>Model: expose tool schemas (provider-specific format)
+        Note over Client,Server: MCP = JSON-RPC 2.0, transport-agnostic (stdio / HTTP). No model involvement in this layer.
+    end
+
+    rect rgb(245, 245, 245)
+        Note over User,API: PHASE 2 - One tool call, end to end
+        User->>Host: "Why did auth-service crash after deploy?"
+        Host->>Model: prompt + context + tool schemas
+        Model-->>Host: tool-use request: grafana_query_logs
+        Note over Model,Host: Model output, NOT an MCP message. Host translates.
+        opt Host policy: human approval
+            Host->>User: approve production log access?
+            User-->>Host: approve
+        end
+        Host->>Client: dispatch tool call
+        Client->>Server: tools/call (JSON-RPC)
+        Server->>API: GET /loki/api/v1/query_range
+        API-->>Server: log streams
+        alt success
+            Server-->>Client: result (resultType=complete)
+            Client-->>Host: tool result
+            Host->>Model: add evidence to context
+        else failure
+            Server-->>Client: result with isError=true
+            Note over Client,Server: Tool errors = isError in result. Protocol errors = JSON-RPC error. Different layers.
+            Host->>Model: error + context, model decides next step
+        end
+    end
+
+    rect rgb(235, 250, 240)
+        Note over User,API: PHASE 3 - Second tool, same pattern
+        Model-->>Host: tool-use request: gitlab_get_deployment_history
+        Note over Host,API: [approval gate] → dispatch → tools/call → GitLab API → result back to model.
+        opt commit inspection needed
+            Model-->>Host: tool-use request: gitlab_get_commit_details (uses SHA from deploy)
+            Note over Host,API: same flow, possibly multiple API calls per tool.
+        end
+    end
+
+    rect rgb(255, 245, 230)
+        Note over User,Model: PHASE 4 - Synthesis
+        Note over Model: Correlate logs + deployment + commit. Separate facts from assumptions.
+        Model-->>Host: final analysis
+        Host-->>User: findings + evidence + uncertainty
+    end

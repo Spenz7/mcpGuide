@@ -1,0 +1,194 @@
+sequenceDiagram
+    autonumber
+
+    actor User
+    participant Host as Claude Desktop (MCP Host / Harness)
+    participant Model as Claude LLM
+    participant GClient as Grafana MCP Client
+    participant GServer as Grafana MCP Server
+    participant Loki as Loki HTTP API
+    participant GLClient as GitLab MCP Client
+    participant GLServer as GitLab MCP Server
+    participant GLAPI as GitLab HTTP API
+
+    rect rgb(235, 245, 255)
+        Note over Host,GLAPI: PHASE 1 - MCP Setup and Tool Discovery
+
+        Note over Host: Host manages MCP Clients and coordinates model interaction.
+        Note over Host: Each MCP Client communicates with exactly one MCP Server.
+
+        Host->>GClient: Create/manage Grafana MCP Client
+        Note over GClient,GServer: Stateless MCP 2026-07-28; JSON-RPC 2.0 over stdio or Streamable HTTP.
+        Note over GClient,GServer: No initialize/initialized handshake in this protocol revision.
+        Note over GClient,GServer: Each request carries protocolVersion and clientCapabilities in params._meta; clientInfo is optional but SHOULD be sent.
+
+        opt Client performs optional capability and version discovery
+            GClient->>GServer: server/discover (JSON-RPC request + required params._meta)
+            GServer-->>GClient: supportedVersions + capabilities; serverInfo in result._meta
+        end
+
+        GClient->>GServer: tools/list (JSON-RPC request + required params._meta)
+        GServer-->>GClient: Grafana tool definitions + input schemas
+        GClient-->>Host: Discovered Grafana tool definitions
+
+        Host->>GLClient: Create/manage GitLab MCP Client
+        Note over GLClient,GLServer: Same MCP protocol, transport and per-request metadata rules.
+
+        opt Client performs optional capability and version discovery
+            GLClient->>GLServer: server/discover (JSON-RPC request + required params._meta)
+            GLServer-->>GLClient: supportedVersions + capabilities; serverInfo in result._meta
+        end
+
+        GLClient->>GLServer: tools/list (JSON-RPC request + required params._meta)
+        GLServer-->>GLClient: GitLab tool definitions + input schemas
+        GLClient-->>Host: Discovered GitLab tool definitions
+
+        Note over GServer,GLServer: Example tools: grafana_query_logs; gitlab_get_deployment_history; gitlab_get_commit_details.
+        Note over GServer,GLServer: MCP Servers expose tool definitions; their implementations execute the actual operations.
+
+        Host->>Model: Make selected tool definitions available in provider-specific format
+        Note over Host: The Host may filter or defer tools; that is an implementation strategy, not an MCP requirement.
+    end
+
+    rect rgb(245, 245, 245)
+        Note over User,Loki: PHASE 2 - User Request and Grafana Log Investigation
+
+        User->>Host: Investigate why auth-service crashed after deployment
+        Host->>Model: Send prompt, conversation context and available tool schemas
+
+        Note over Model: LLM reasons about the request and selects a suitable tool.
+        Model-->>Host: Provider-specific tool-use request: grafana_query_logs
+        Note over Model,Host: This is not an MCP JSON-RPC message. Host translates.
+        Note over Host: Host interprets the tool request and applies its policies.
+
+        opt Host policy requires user confirmation
+            Host->>User: Request approval to query production logs
+            alt User approves
+                User-->>Host: Approve
+            else User denies
+                User-->>Host: Deny
+                Note over Host: Host skips the tools/call request.
+                Host->>Model: Return denial information
+                Model-->>Host: Respond without production log evidence
+                Host-->>User: Explain that access was not granted
+            end
+        end
+
+        Note over Host,GClient: Tool execution proceeds only if permitted by Host policy.
+        Host->>GClient: Internal dispatch of grafana_query_logs
+        Note over Host,GClient: Internal Host action; not an MCP protocol message.
+
+        GClient->>GServer: tools/call + tool name + arguments + required params._meta
+        Note right of GClient: MCP Client sends a JSON-RPC request to its associated MCP Server.
+
+        Note over GServer: Server validates arguments and executes the tool implementation.
+        GServer->>Loki: GET /loki/api/v1/query_range
+        Note right of GServer: Includes LogQL query, time range and relevant request parameters.
+        Loki-->>GServer: Matching log streams, timestamps and log lines
+
+        alt Loki query succeeds
+            GServer-->>GClient: JSON-RPC result containing MCP tool result (resultType=complete)
+            GClient-->>Host: Return tool result
+            Host->>Model: Add Grafana results to conversation context
+        else Loki API or tool execution fails
+            GServer-->>GClient: MCP tool result with isError=true
+            GClient-->>Host: Return tool execution error
+            Host->>Model: Provide tool error and available context
+            Note over Model: Model may explain the failure or try another approach.
+        end
+
+        Note over GClient,GServer: Tool execution errors use isError=true in a result; protocol/request failures use a JSON-RPC error response.
+    end
+
+    rect rgb(235, 250, 240)
+        Note over User,GLAPI: PHASE 3 - GitLab Deployment Investigation
+
+        Note over Model: Model uses available log evidence to decide whether deployment history is relevant.
+        Model-->>Host: Provider-specific tool-use request: gitlab_get_deployment_history
+        Note over Model,Host: The model requests a tool; it does not directly call the GitLab API.
+
+        opt Host policy requires user confirmation
+            Host->>User: Request approval to retrieve deployment history
+            alt User approves
+                User-->>Host: Approve
+            else User denies
+                User-->>Host: Deny
+                Note over Host: Host skips the tools/call request.
+                Host->>Model: Return denial information
+                Note over Model: Model continues with the evidence already available.
+            end
+        end
+
+        Note over Host,GLClient: Tool execution proceeds only if permitted by Host policy.
+        Host->>GLClient: Internal dispatch of gitlab_get_deployment_history
+        Note over Host,GLClient: Internal Host action; not an MCP protocol message.
+
+        GLClient->>GLServer: tools/call + tool name + arguments + required params._meta
+        Note right of GLClient: JSON-RPC request sent through the GitLab MCP Client.
+
+        Note over GLServer: Server validates arguments and executes its tool implementation.
+        GLServer->>GLAPI: GET /projects/:id/deployments
+        Note right of GLServer: GitLab REST API request, authenticated as configured.
+        GLAPI-->>GLServer: Deployment records, including deployed commit SHA
+
+        alt Deployment history retrieved successfully
+            GLServer-->>GLClient: JSON-RPC result containing MCP tool result (resultType=complete)
+            GLClient-->>Host: Return deployment history
+            Host->>Model: Add deployment records and commit SHA to context
+        else GitLab API or tool execution fails
+            GLServer-->>GLClient: MCP tool result with isError=true
+            GLClient-->>Host: Return tool execution error
+            Host->>Model: Provide tool error and available context
+            Note over Model: Model may explain the failure or continue without deployment evidence.
+        end
+
+        opt Model determines that commit inspection is needed
+            Model-->>Host: Provider-specific tool-use request: gitlab_get_commit_details
+            Note over Model: Model uses the deployment's commit SHA to request further evidence.
+
+            opt Host policy requires user confirmation
+                Host->>User: Request approval to inspect commit details
+                alt User approves
+                    User-->>Host: Approve
+                else User denies
+                    User-->>Host: Deny
+                    Note over Host: Host skips the tools/call request.
+                    Host->>Model: Return denial information
+                    Note over Model: Model continues without commit details.
+                end
+            end
+
+            Note over Host,GLClient: Commit inspection proceeds only if permitted by Host policy.
+            Host->>GLClient: Internal dispatch of gitlab_get_commit_details
+            GLClient->>GLServer: tools/call + tool name + arguments + required params._meta
+
+            GLServer->>GLAPI: GET /projects/:id/repository/commits/:sha
+            GLAPI-->>GLServer: Commit metadata
+
+            GLServer->>GLAPI: GET /projects/:id/repository/commits/:sha/diff
+            GLAPI-->>GLServer: Commit code diff
+
+            alt Commit inspection succeeds
+                GLServer-->>GLClient: JSON-RPC result containing MCP tool result (resultType=complete)
+                GLClient-->>Host: Return commit details and diff
+                Host->>Model: Add commit evidence to conversation context
+            else GitLab API or tool execution fails
+                GLServer-->>GLClient: MCP tool result with isError=true
+                GLClient-->>Host: Return tool execution error
+                Host->>Model: Provide tool error and available context
+            end
+        end
+    end
+
+    rect rgb(255, 245, 230)
+        Note over User,Model: PHASE 4 - Evidence Synthesis and Final Response
+
+        Note over Model: Model considers the available Grafana and GitLab evidence.
+        Note over Model: It correlates timestamps, deployment records, commit details and log messages.
+        Note over Model: It distinguishes observed facts from assumptions and missing evidence.
+
+        Model-->>Host: Final evidence-based analysis
+        Note over Model,Host: Model produces a response; it does not directly send it to the user.
+
+        Host-->>User: Present findings, supporting evidence and uncertainty
+    end
